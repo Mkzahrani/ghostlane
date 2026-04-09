@@ -1,0 +1,325 @@
+Build a mobile-first web app called “Live MCQ Answer” with a clean, minimal UI optimized for phone screens.
+
+GOAL
+The app allows users to open a shared link on their phones and use it in two modes:
+1. Camera tab: a device points its phone camera steadily at a screen showing multiple-choice exam questions. After the user taps Start, the app captures one image every 60 seconds in the background, sends it to the backend, gets the answer from the provided Python function, and stores/broadcasts the result.
+2. Answer tab: shows the latest detected question answer in real time. This tab must update automatically without refresh. It should work on the same device or on a different device using the same public link.
+
+IMPORTANT PRODUCT BEHAVIOR
+- No login, no signup, no accounts.
+- Anyone with the link can use it.
+- Camera permission is requested only when entering Camera mode or tapping enable camera.
+- The app must continue the capture loop while the user stays on the site and the session is running.
+- If the user switches from Camera tab to Answer tab on the same device, the capture loop must keep running in the background.
+- If one phone is on Camera tab and another phone is on Answer tab, the Answer tab must update seamlessly and automatically whenever a new answer is detected.
+- For starters, assume there is only one shared global live session.
+- Keep the implementation simple, robust, and easy to run in Replit.
+
+TECH STACK
+Use this exact stack unless there is a strong reason not to:
+- Frontend: React + TypeScript + Vite
+- Styling: Tailwind CSS
+- Backend: Python Flask
+- Real-time updates: Flask-SocketIO
+- Image upload/capture transport: standard HTTP POST from frontend to backend
+- In-memory storage for current session state for now. No database required in v1.
+- Organize code cleanly into frontend and backend folders if needed.
+
+CORE UX
+The app should feel like a lightweight real-time tool.
+
+BOTTOM NAVIGATION
+Create a fixed bottom navigation with exactly 2 tabs:
+- Camera
+- Answer
+
+CAMERA TAB UI
+Include:
+- live camera preview
+- status badge: Idle / Running / Camera Off / Error
+- button to enable camera
+- Start button
+- Stop button
+- small text showing:
+  - capture interval: every 60 seconds
+  - last capture time
+  - last processing result time
+- a note to keep the phone stable and pointed at the question screen
+- a compact log area showing recent events like:
+  - Camera enabled
+  - Capture sent
+  - Answer received
+  - Error processing image
+
+ANSWER TAB UI
+Include:
+- large answer card showing:
+  - answer letter prominently, e.g. A / B / C / D
+  - correct answer text
+- question preview showing first 8–16 words
+- explanation text
+- timestamp of latest result
+- connection status: Live / Reconnecting / Offline
+- a waiting state if no answer has been processed yet
+
+REAL-TIME MULTI-DEVICE BEHAVIOR
+Implement real-time sync so all open clients receive updates automatically.
+- When backend finishes processing an image, broadcast the latest answer result to all connected clients via Socket.IO.
+- Answer tab should subscribe and update live instantly.
+- Camera tab can also show the latest result received.
+
+CAMERA CAPTURE LOGIC
+Implement the Camera tab so it:
+- uses getUserMedia to access the rear-facing camera on supported mobile devices
+- shows the live stream in a video element
+- captures a frame to canvas
+- converts it to JPEG blob/base64
+- sends it to backend every 60 seconds only while running
+- starts immediately with first capture when Start is pressed, then continues every 60 seconds
+- stops cleanly when Stop is pressed
+- avoids duplicate overlapping uploads if one request is still processing
+- keeps the loop alive while user changes tabs inside the SPA
+- cleans up camera stream and timers correctly when needed
+
+IMPORTANT IMPLEMENTATION DETAIL
+The camera capture logic must be placed in a persistent top-level React component/service so it does not stop when switching between Camera and Answer tabs inside the app. Do not place the interval solely inside a tab component that unmounts on tab switch. The capture controller should persist across tab changes.
+
+BACKEND API
+Create these endpoints and socket behavior:
+
+1. POST /api/process-frame
+- accepts captured image from frontend
+- saves temporary image safely
+- runs the provided Python function on it
+- computes answer_letter from correct_answer and choices if not already present
+- updates shared in-memory latest result
+- emits socket event like latest_answer_updated
+- returns JSON result
+
+2. GET /api/latest-answer
+- returns the latest processed answer result
+- used by frontend on initial Answer tab load before socket updates arrive
+
+3. Socket.IO events
+- on connect: client subscribes automatically
+- backend emits latest_answer_updated with full latest result payload
+- optionally emit processing_status updates
+
+DATA MODEL FOR LATEST RESULT
+Use a structure like:
+{
+  "question": "full extracted question",
+  "question_preview": "first 8 or 12 words",
+  "choices": ["...", "...", "...", "..."],
+  "correct_answer": "...",
+  "answer_letter": "A",
+  "explanation": "...",
+  "processed_at": "ISO timestamp"
+}
+
+QUESTION PREVIEW RULE
+Backend should generate question_preview from the first 8 words of question.
+
+PROVIDED FUNCTION
+Use the following function exactly as the core solver. Wrap it into the backend service. You may adapt it only as needed to accept a temporary uploaded file path and return answer_letter too.
+
+import base64
+import json
+import mimetypes
+from pathlib import Path
+from openai import OpenAI
+
+OPENAI_API_KEY="YOUR_OPENAI_API_KEY_HERE"
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+
+def answer_mcq_from_image(image_path: str, model: str = "gpt-5.4-mini") -> dict:
+    """
+    Takes an image of a multiple-choice question and returns:
+    - extracted question text
+    - extracted answers
+    - correct answer
+    - explanation
+
+    Returns a Python dict.
+    """
+    path = Path(image_path)
+
+    if not path.exists():
+        raise FileNotFoundError(f"Image not found: {image_path}")
+
+    mime_type, _ = mimetypes.guess_type(path.name)
+    if mime_type is None:
+        mime_type = "image/jpeg"
+
+    image_b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
+    data_url = f"data:{mime_type};base64,{image_b64}"
+
+    prompt = """
+You are reading a screenshot of a multiple-choice exam question.
+
+The exam uses the latest PMBOK version, and the question is designed to test knowledge of project management concepts.
+
+Your job:
+1. Extract the question text exactly as clearly as possible.
+2. Extract all answer choices in order.
+3. Identify the single best correct answer.
+4. Return ONLY valid JSON in this exact schema:
+
+{
+  "question": "string",
+  "choices": ["choice 1", "choice 2", "choice 3", "choice 4"],
+  "correct_answer": "one of the choices exactly",
+  "explanation": "brief explanation"
+}
+
+Important:
+- Do not add markdown.
+- Do not add code fences.
+- If text is slightly unclear, reconstruct it carefully from context.
+"""
+
+    response = client.responses.create(
+        model=model,
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt},
+                    {
+                        "type": "input_image",
+                        "image_url": data_url,
+                        "detail": "high"
+                    },
+                ],
+            }
+        ],
+    )
+
+    text = response.output_text.strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Model did not return valid JSON.\nRaw output:\n{text}") from e
+    
+
+IMPORTANT BACKEND RULES
+- Store OPENAI_API_KEY in environment variables, never hardcode it
+- Add strong error handling for:
+  - missing image
+  - invalid model output
+  - camera upload failures
+  - OpenAI quota/API errors
+- Return readable JSON errors
+- Use temporary file cleanup after processing
+- Add CORS/config only if needed for same-origin dev setup
+
+FRONTEND DETAILS
+- Mobile-first layout
+- Large touch-friendly buttons
+- Very readable answer letter
+- Sticky bottom nav
+- Clean white/dark-neutral UI
+- Avoid clutter
+- Use a simple state store or context to manage:
+  - active tab
+  - live camera status
+  - running state
+  - latest answer
+  - socket connection state
+  - logs/events
+
+STATE MANAGEMENT REQUIREMENTS
+Need app-level shared state for:
+- current tab
+- camera stream active boolean
+- capture loop running boolean
+- last capture timestamp
+- last result timestamp
+- latest answer payload
+- processing in progress boolean
+- socket live status
+This state must survive tab switches in the SPA.
+
+FILES / STRUCTURE
+Create a well-structured project with clear files, such as:
+- frontend/src/App.tsx
+- frontend/src/components/BottomNav.tsx
+- frontend/src/components/CameraView.tsx
+- frontend/src/components/AnswerView.tsx
+- frontend/src/context/AppContext.tsx or equivalent
+- frontend/src/services/cameraController.ts or similar
+- frontend/src/services/socket.ts
+- backend/app.py
+- backend/services/solver.py
+- backend/services/session_state.py
+- backend/requirements.txt
+
+PROCESSING FLOW
+Implement this exact flow:
+1. User opens app
+2. App shows Camera and Answer tabs
+3. User goes to Camera
+4. User enables camera permission
+5. User taps Start
+6. App captures an image immediately
+7. App POSTs image to backend
+8. Backend runs solver
+9. Backend computes answer_letter if needed
+10. Backend stores latest result in memory
+11. Backend broadcasts latest_answer_updated
+12. Any Answer tab on any device updates instantly
+13. Every 60 seconds, repeat until Stop is pressed
+
+EDGE CASES
+Handle these gracefully:
+- user denies camera permission
+- no rear camera available
+- backend returns invalid JSON
+- OpenAI API error or exceeded quota
+- network interruption
+- socket disconnected then reconnects
+- Start clicked twice
+- Stop clicked while request is in flight
+- switching tabs while running
+- opening Answer tab before any result exists
+
+QUALITY REQUIREMENTS
+- Production-style clean code
+- TypeScript types for frontend payloads
+- comments only where useful
+- no fake placeholder logic for core features
+- the app should be runnable in Replit
+- include setup instructions in README
+- include env example file
+- include requirements and package dependencies
+- make the UI actually polished, not barebones
+
+README REQUIREMENTS
+Write a concise README that explains:
+- what the app does
+- how to install dependencies
+- how to set OPENAI_API_KEY
+- how to run frontend and backend
+- how real-time updates work
+- current limitations:
+  - one shared global session
+  - no authentication
+  - in-memory state resets on server restart
+
+FINAL DELIVERABLE
+Return the full working project code, not only an outline.
+Ensure the app runs in Replit with minimal changes.
+Do not replace the OpenAI solving logic with mocks.
+Use the provided function as the real solver core.
+
+Two small additions I recommend appending under the function before sending it to Replit:
+
+Also modify the solver so the backend always adds:
+- answer_letter
+- question_preview = first 8 words of question
+- processed_at = current ISO timestamp
+For v1, use a single shared room/session called "global". All clients subscribe to it automatically.
+
+If you want, I can also turn this into a sharper “Cursor/Replit agent” prompt with exact file-by-file implementation instructions.
