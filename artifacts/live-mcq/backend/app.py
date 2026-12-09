@@ -3,7 +3,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-from flask import Flask, Blueprint, jsonify, request
+from flask import Flask, Blueprint, jsonify, request, send_from_directory
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
@@ -11,6 +11,7 @@ import session_state
 from solver import answer_mcq_from_image
 
 app = Flask(__name__)
+FRONTEND_DIST = Path(__file__).resolve().parents[1] / "dist" / "public"
 app.config["SECRET_KEY"] = os.environ.get("SESSION_SECRET", "dev-secret-key")
 
 CORS(app, resources={"/*": {"origins": "*"}})
@@ -92,7 +93,18 @@ def process_frame():
 
 
 app.register_blueprint(api)
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def serve_frontend(path):
+    if path.startswith("flask/"):
+        return jsonify({"error": "Not found"}), 404
 
+    requested_file = FRONTEND_DIST / path
+
+    if path and requested_file.is_file():
+        return send_from_directory(FRONTEND_DIST, path)
+
+    return send_from_directory(FRONTEND_DIST, "index.html")
 
 @socketio.on("connect")
 def on_connect():
@@ -107,5 +119,5 @@ def on_disconnect():
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("FLASK_PORT", 5001))
+    port = int(os.environ.get("PORT", os.environ.get("FLASK_PORT", 5001)))
     socketio.run(app, host="0.0.0.0", port=port, debug=False)
